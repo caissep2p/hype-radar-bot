@@ -24,16 +24,23 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; HypeRadar/2.0)"}
 # --- Réglages de la stratégie (modifie ces chiffres) ---
 MAX_AGE_HOURS = 12            # token créé il y a moins de 12 h
 MIN_VOLUME = 100_000          # volume 24 h minimum ($). Monte pour être plus sélectif.
-MIN_MCAP = 20_000             # capitalisation minimum ($) : évite les tokens morts
+MIN_MCAP = 50_000             # capitalisation minimum ($) : évite les tokens morts
 MAX_MCAP = 3_000_000          # capitalisation maximum ($) : « modérée », pas déjà énorme
 LISTEN_SECONDS = 90           # écoute entre deux analyses
 RUN_SECONDS = 9 * 60          # durée d'un passage complet (GitHub lance le bot moins souvent que prévu)
 HEARTBEAT_HOURS = 6           # message de bilan toutes les 6 h
-EARLY_VOL1 = 25_000           # signal précoce : volume de la dernière heure ($)
+EARLY_VOL1 = 60_000           # signal précoce : volume de la dernière heure ($)
 EARLY_MAX_AGE_H = 6           # le signal précoce ne vaut que pour les tokens très jeunes
-EARLY_MIN_TXNS = 250          # et seulement s'il y a beaucoup de transactions
-EARLY_MIN_RATIO = 1.15        # achats / ventes minimum (plus d'acheteurs que de vendeurs)
+EARLY_MIN_TXNS = 600          # et seulement s'il y a beaucoup de transactions
+EARLY_MIN_RATIO = 1.5         # achats / ventes minimum (plus d'acheteurs que de vendeurs)
 EARLY_MAX_MCAP = 1_500_000
+# Signal ULTRA précoce : token de moins de 30 min, avant la foule (plus de faux signaux, mais tu arrives plus tôt)
+ULTRA_MAX_AGE_H = 0.5
+ULTRA_VOL1 = 15_000           # volume déjà échangé ($)
+ULTRA_MIN_TXNS = 150          # transactions
+ULTRA_MIN_RATIO = 2.0         # achats / ventes (2 achats pour 1 vente)
+ULTRA_MIN_MCAP = 15_000
+ULTRA_MAX_MCAP = 400_000
 DEDUP_HOURS = 3               # un seul token par sujet toutes les 3 h (évite 5 alertes sur le même mème)
 MAX_ALERTS = 2                # alertes max par passage
 ALERT_TTL = 24 * 3600         # on ne reparle pas du même token avant 24 h
@@ -57,13 +64,18 @@ def load_state():
         "alerted": {m: t for m, t in (data.get("_alerted") or {}).items() if now - t < ALERT_TTL},
         # noms déjà signalés : [[heure, nom], ...]
         "names": [n for n in (data.get("_names") or []) if now - n[0] < DEDUP_HOURS * 3600],
+        "offset": data.get("_tg_offset", 0),
+        # tokens que tu as lancés et que le bot suit : {mint: {t, name, done: [1, 24]}}
+        "watch": {m: v for m, v in (data.get("_watch") or {}).items() if now - v.get("t", 0) < 8 * 86400},
+        "results": (data.get("_results") or [])[-60:],
         "hb": data.get("_hb") or {"last": 0, "heard": 0, "runs": 0, "best": [0, 0, ""], "best1": [0, 0, ""]},
     }
 
 
 def save_state(state):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump({"_tracked": state["tracked"], "_alerted": state["alerted"], "_names": state["names"], "_hb": state["hb"]}, f)
+        json.dump({"_tracked": state["tracked"], "_alerted": state["alerted"], "_names": state["names"], "_hb": state["hb"],
+                   "_tg_offset": state["offset"], "_watch": state["watch"], "_results": state["results"]}, f)
 
 
 # ---------- Source 1 : écoute des nouveaux tokens Pump.fun (PumpPortal, gratuit) ----------
@@ -196,7 +208,8 @@ Réponds UNIQUEMENT avec un JSON :
 - "concept" : en FRANÇAIS, 1 phrase courte qui explique le mème du token original (de quoi ça parle, pourquoi c'est drôle).
 - "copycats" : EXACTEMENT 3 idées. Chaque nom = le concept de base + UN mot-clé viral différent
   (ex : Heartbeat Cat, Heartbeat Dog, Heartbeat Pepe). Nom de 32 caractères max, en anglais.
-  Ticker : court, 3 à 6 lettres/chiffres MAJUSCULES, sans le $, différent du ticker original, différent entre les 3 idées.
+  Ticker : court, 3 à 6 LETTRES MAJUSCULES, sans chiffres, sans le $, différent du ticker original, différent entre les 3 idées.
+  Les 3 mots-clés viraux doivent être précis et amusants (animal, personnage, objet, mot d'argot crypto), jamais génériques comme « Meme », « Coin », « Token ».
 - "image_prompt" : en ANGLAIS, un prompt d'image (style DALL-E) qui reprend l'esthétique du token original
   mais avec la variante de la première idée. Logo carré, fond uni, style sticker/cartoon, couleurs vives.
   Interdit : visage de vraie personne, logo de marque, texte dans l'image.
@@ -224,7 +237,10 @@ def ask_ai(name, symbol, description):
                 ideas.append((n, t))
         if len(ideas) < 3:
             return None
-        return {"concept": str(data.get("concept", "")).strip()[:300] or "Concept non identifié.",
+        concept = str(data.get("concept", "")).strip()[:300] or "Concept non identifié."
+        if not description:
+            concept = "(supposition d'après le nom, ouvre la page du token pour vérifier) " + concept
+        return {"concept": concept,
                 "ideas": ideas, "image_prompt": str(data.get("image_prompt", "")).strip()[:500]}
     except Exception as e:
         print(f"⚠️ Erreur Groq : {e}")
@@ -245,9 +261,17 @@ def send_text(text):
 
 def classify(s, age_h):
     """Renvoie le type de signal : explosion, momentum précoce, ou None."""
-    if age_h > MAX_AGE_HOURS or not (MIN_MCAP <= s["mc"] <= MAX_MCAP):
+    if age_h > MAX_AGE_HOURS:
         return None
-    if s["vol"] >= MIN_VOLUME:
+    u_txns = s["buys1"] + s["sells1"]
+    if (age_h <= ULTRA_MAX_AGE_H and s["vol1"] >= ULTRA_VOL1 and u_txns >= ULTRA_MIN_TXNS
+            and s["buys1"] / max(s["sells1"], 1) >= ULTRA_MIN_RATIO
+            and ULTRA_MIN_MCAP <= s["mc"] <= ULTRA_MAX_MCAP):
+        return "🚀 Ultra précoce (moins de 30 min, avant la foule)"
+    if not (MIN_MCAP <= s["mc"] <= MAX_MCAP):
+        return None
+    # Explosion : gros volume ET encore chaud (une part importante du volume date de la dernière heure)
+    if s["vol"] >= MIN_VOLUME and s["vol1"] >= max(20_000, 0.15 * s["vol"]):
         return "🔥 Explosion"
     txns = s["buys1"] + s["sells1"]
     ratio = s["buys1"] / max(s["sells1"], 1)
@@ -265,6 +289,8 @@ def build_message(mint, st, age_h, ai, similar, signal=""):
         f"<b>Stats actuelles :</b> Vol 24h : ${st['vol']:,.0f} | MC : ${st['mc']:,.0f}",
         f"<b>Dernière heure :</b> Vol ${st['vol1']:,.0f} | Achats/Ventes : {st['buys1']}/{st['sells1']} | Prix {st['chg1']:+.0f}%",
         f"<b>Signal :</b> {signal}",
+        *(["⚠️ Signal très précoce : plus risqué, mais tu arrives avant la foule. Vérifie vite la page du token."]
+          if signal.startswith("🚀") else []),
         f"<b>Concept :</b> {e(ai['concept'])}",
         "",
         "💡 <b>Idées de Copycat :</b>",
@@ -280,9 +306,85 @@ def build_message(mint, st, age_h, ai, similar, signal=""):
         lines.append("✅ Terrain encore libre, fonce !")
     else:
         lines.append("🟡 Zone intermédiaire : il reste de la place, mais ça se remplit.")
-    lines += ["", f"<code>{mint}</code>",
+    tweet = (f"📡 Trending on Pump.fun, {age_h * 60:.0f} min old\n"
+             f"${st['symbol']} | Vol 1h: ${st['vol1']:,.0f} | MC: ${st['mc']:,.0f} | "
+             f"Buys/Sells: {st['buys1']}/{st['sells1']}\n"
+             "Not a recommendation. Most tokens go to zero. DYOR.")
+    lines += ["", "📝 <b>Tweet radar (à copier) :</b>", f"<code>{e(tweet)}</code>",
+              "", f"<code>{mint}</code>",
               f"<a href=\"https://pump.fun/coin/{mint}\">Pump.fun</a> · "
               f"<a href=\"https://dexscreener.com/solana/{mint}\">DexScreener</a>"]
+    return "\n".join(lines)
+
+
+
+# ---------- Suivi de tes tokens : envoie un CA au bot sur Telegram ----------
+CA_RE = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}")
+
+
+def poll_commands(state):
+    """Lit tes messages Telegram : un CA = « suis ce token » ; « bilan » = résumé de tes résultats."""
+    try:
+        res = requests.get(f"{TG_API}/getUpdates", params={"offset": state["offset"], "timeout": 0,
+                           "allowed_updates": json.dumps(["message"])}, timeout=20).json()
+    except Exception as e:
+        print(f"⚠️ getUpdates : {e}")
+        return
+    for u in res.get("result", []):
+        state["offset"] = u["update_id"] + 1
+        msg = u.get("message") or {}
+        if str((msg.get("chat") or {}).get("id")) != CHAT_ID:
+            continue
+        text = (msg.get("text") or "").strip()
+        if text.lower().startswith("bilan"):
+            send_text(results_summary(state))
+            continue
+        m = CA_RE.search(text)
+        if m and m.group(0) not in state["watch"]:
+            mint = m.group(0)
+            stt = dex_stats([mint]).get(mint)
+            name = (stt or {}).get("name") or "token"
+            state["watch"][mint] = {"t": time.time(), "name": name, "done": []}
+            send_text(f"👀 Je suis <b>{html.escape(name)}</b> :\n<code>{mint}</code>\n"
+                      "Je t'écris son état dans 1 h puis dans 24 h. Envoie « bilan » pour le résumé.")
+
+
+def follow_up(state):
+    now = time.time()
+    due = [(m, v) for m, v in state["watch"].items()
+           if any(now - v["t"] >= h * 3600 and h not in v["done"] for h in (1, 24))]
+    if not due:
+        return
+    stats = dex_stats([m for m, _ in due])
+    for mint, v in due:
+        for h in (1, 24):
+            if now - v["t"] < h * 3600 or h in v["done"]:
+                continue
+            s = stats.get(mint)
+            v["done"].append(h)
+            if not s:
+                send_text(f"📊 {html.escape(v['name'])} ({h} h après) : aucune donnée sur DexScreener (token sans échanges ?).")
+                state["results"].append([mint, v["name"], h, 0, 0, 0])
+                continue
+            tx = s["buys1"] + s["sells1"]
+            verdict = "💤 aucune activité" if tx < 5 else ("🌱 un peu d'activité" if tx < 50 else "🔥 de l'activité")
+            send_text(f"📊 <b>{html.escape(v['name'])}</b> ({h} h après le lancement)\n"
+                      f"Vol 24h : ${s['vol']:,.0f} | MC : ${s['mc']:,.0f}\n"
+                      f"Dernière heure : {s['buys1']} achats / {s['sells1']} ventes (tes propres achats inclus)\n"
+                      f"{verdict}")
+            state["results"].append([mint, v["name"], h, s["vol"], s["mc"], tx])
+
+
+def results_summary(state):
+    r1 = {x[0]: x for x in state["results"] if x[2] == 1}
+    if not r1:
+        return "📒 Aucun résultat pour l'instant. Envoie-moi le CA d'un token que tu as lancé."
+    active = sum(1 for x in r1.values() if x[5] >= 50)
+    lines = [f"📒 <b>Bilan : {len(r1)} token(s) suivi(s) à 1 h</b>",
+             f"• {active} avec de l'activité (50+ transactions), {len(r1) - active} sans."]
+    for x in list(r1.values())[-8:]:
+        lines.append(f"• {html.escape(x[1])} : vol ${x[3]:,.0f} | MC ${x[4]:,.0f} | {x[5]} transactions")
+    lines.append("Règle : si après 15 lancements presque aucun n'a d'activité, on change de méthode.")
     return "\n".join(lines)
 
 
@@ -305,6 +407,8 @@ def explain(s, age_h):
 
 def cycle(state, listen_secs, first):
     now = time.time()
+    poll_commands(state)
+    follow_up(state)
 
     # 1) On écoute les nouveaux tokens et on les ajoute à la liste de suivi
     heard = asyncio.run(listen(listen_secs))
@@ -379,7 +483,7 @@ def cycle(state, listen_secs, first):
         if words(s["name"]) & recent_words:
             print(f"♻️ {s['name']} : sujet déjà signalé récemment, ignoré.")
             continue
-        rank = (1 if signal.startswith("🔥") else 0, s["vol1"])
+        rank = (2 if signal.startswith("🚀") else (1 if signal.startswith("🔥") else 0), s["vol1"])
         candidates.append((rank, mint, age_h, s, signal))
     candidates.sort(key=lambda c: c[0], reverse=True)
     print(f"🔎 {len(candidates)} token(s) tendance trouvé(s).")
